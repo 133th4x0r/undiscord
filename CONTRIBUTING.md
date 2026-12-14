@@ -1,14 +1,24 @@
 # Contributing
 
 # Before making any changes ✋
-## Do not edit files at top
+## Edit the userscript, not `src/`
 
-Please do not make changes to the `.js` files in the top directory!  
-Only make changes to the files inside the `src/` folder, otherwise I can't merge your changes back to the project.
+**In this fork, `deleteDiscordMessages.user.js` is the source.** It is the file that people install, so edit it directly.
 
-Also, do not commit changes to the `deleteDiscordMessages.user.js` file!
+- Edit `deleteDiscordMessages.user.js` in the top directory.
+- Do **not** run `npm run build` or `npm start`. The build reads `src/index.js` and writes the result to `deleteDiscordMessages.user.js`. It would put the old `src/` code back, and your changes would be lost.
+- The `src/` folder is an older copy and does not match the userscript. Leave it alone.
+- `npm run lint` and `npm test` read `src/` only, so they do not check the userscript. Use this to check the userscript for syntax errors:
 
-Do not alter the version, because I may have to change this depending on the order of things that get merged into main. So please leave it as is to avoid conflicts.
+  ```
+  node --check deleteDiscordMessages.user.js
+  ```
+
+- Do not change the version in the userscript header. It is easier to change it for a release.
+
+## Sending changes to the original project
+
+The original project takes changes to `src/` only. If you want to send a fix upstream, port the change into `src/` first, and test it there. Do not mix that work into this fork.
 
 ## Oddities about this project
 
@@ -26,28 +36,18 @@ Do not alter the version, because I may have to change this depending on the ord
 
 -------------------------------------------------------------------------------
 
-# Building the project
-# Now that you read that, this is what you do
+# Testing your changes locally
 
-If you're unfamilliar with compiled Javascript, this is how you do it:
+In this fork you do not compile. The userscript is the code that runs.
 
-1. Clone the repository to your computer
-2. Open the terminal inside the cloned directory
-3. Run `npm i` to download the project dependencies 
-4. Run `npm start` it will automatically compile the project, when you make changes
-
-## Testing your changes locally
-
-#### Click to watch video (45 seconds):
-[![Video Instructions](https://img.youtube.com/vi/AKTCvzvcPig/0.jpg)](https://www.youtube.com/watch?v=AKTCvzvcPig)
-https://www.youtube.com/watch?v=AKTCvzvcPig
-
-Open the URL that shows up in your console when you run `npm start` it will ask you to install a development version of Undiscord.
-You need to click the update button every time you make changes in TamperMonkey, or reinstall it by opening the URL again.
+1. Open the userscript in your userscript manager (Tampermonkey or Violentmonkey).
+2. Replace its contents with your edited `deleteDiscordMessages.user.js`.
+3. Save, then reload the Discord tab.
 
 You can alternatively test manually:
 
-Copy the contents of the `deleteDiscordMessages.user.js` at the top of the repository,
-and paste it directly into your browser console.
+Copy the contents of `deleteDiscordMessages.user.js` and paste it directly into your browser console on the Discord tab.
+
+For a quicker loop, point the userscript manager at the local file and let it watch the file for changes.
 
 ----------------------------------------------------------------
