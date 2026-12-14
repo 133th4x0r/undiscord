@@ -1148,6 +1148,7 @@ var undiscordUiCss = (`
       _historyBeforeId: null,
       _historyExhausted: false,
       _historyFetchedPages: 0,
+      _historyProbeDone: false,
       _batchActive: false,
       _batchDelCount: 0,
       _batchFailCount: 0,
@@ -1199,6 +1200,7 @@ var undiscordUiCss = (`
         _historyBeforeId: null,
         _historyExhausted: false,
         _historyFetchedPages: 0,
+        _historyProbeDone: false,
         _batchActive: false,
         _batchDelCount: 0,
         _batchFailCount: 0,
@@ -1359,7 +1361,8 @@ var undiscordUiCss = (`
       const groups = matched.map((m) => [{ ...m, hit: true }]);
 
       // Keep displayed totals exact; do not add a synthetic +1 "sentinel".
-      const pseudoTotal = this.state.grandTotal + matched.length;
+      const processedSoFar = this.state.delCount + this.state.failCount;
+      const pseudoTotal = Math.max(this.state.grandTotal, processedSoFar + matched.length);
       const data = {
         analytics_id: 'history_scan',
         messages: groups,
@@ -1374,6 +1377,97 @@ var undiscordUiCss = (`
         `exhausted=${this.state._historyExhausted ? 'yes' : 'no'}`
       );
       return data;
+    }
+
+    /**
+     * Pick the message that matched the search query from a search result group.
+     * Discord returns hit groups as arrays. Some responses lost the `hit` marker,
+     * or wrap the group in an object, so fall back to our own filters.
+     */
+    pickHitMessage(convo) {
+      const group = Array.isArray(convo)
+        ? convo
+        : (Array.isArray(convo?.messages) ? convo.messages : null);
+      if (!group || !group.length) return null;
+
+      const marked = group.find(message => message?.hit === true);
+      if (marked) return marked;
+
+      // Some responses omit the `hit` marker. Use the message that passes our filters.
+      const localMatch = group.find((message) => {
+        try {
+          return this.messageMatchesLocalHistoryFilters(message);
+        } catch {
+          return false;
+        }
+      });
+      if (localMatch) return localMatch;
+
+      // Without author/content/id filters, every message in the group is in scope.
+      const hasLocalFilter = !!(
+        this.options.authorId || this.options.content || this.options.hasFile ||
+        this.options.hasLink || this.options.minId || this.options.maxId
+      );
+      return hasLocalFilter ? null : (group[0] || null);
+    }
+
+    /**
+     * Check a limited number of channel history pages for a message that
+     * matches the current filters. Used before switching to a full history scan.
+     */
+    async probeHistoryForMatches(maxPages = 20) {
+      const channelId = String(this.options.channelId || '').trim();
+      if (!channelId || !this.options.authToken) return false;
+
+      let before = this.options.maxId ? String(toSnowflake(this.options.maxId)) : '';
+      try {
+        for (let page = 0; page < maxPages; page++) {
+          if (!this.state.running) return false;
+          const qs = queryString([['limit', '100'], ['before', before || undefined]]);
+          const resp = await fetch(`https://discord.com/api/v9/channels/${channelId}/messages?${qs}`, {
+            headers: { Authorization: this.options.authToken },
+          });
+          if (!resp.ok) return false;
+
+          const batch = await resp.json();
+          const list = Array.isArray(batch) ? batch : [];
+          if (!list.length) return false;
+
+          if (list.some((m) => this.messageMatchesLocalHistoryFilters(m))) {
+            log.verb(`history:probe found matching messages in page ${page + 1} of channel ${channelId}`);
+            return true;
+          }
+
+          before = String(list[list.length - 1]?.id || '');
+          if (!before) return false;
+          await this.waitWithTracking(120);
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+
+    /**
+     * Fall back to reading the channel history when the search index returns
+     * nothing usable. The history endpoint returns messages that really exist.
+     */
+    async tryHistoryScanFallback(reason) {
+      if (this.state._historyScanActive) return false;
+
+      const channelId = String(this.options.channelId || '').trim();
+      if (!channelId) return false;
+
+      this.state._historyScanActive = true;
+      this.state._historyBeforeId = this.options.maxId ? String(toSnowflake(this.options.maxId)) : null;
+      this.state._historyExhausted = false;
+      this.state._historyFetchedPages = 0;
+      this.state._emptyPageStreak = 0;
+      log.warn(
+        `Search found no usable messages (${reason}).`,
+        `Switching to a direct history scan of channel ${channelId}...`
+      );
+      return true;
     }
 
     async getGuildChannelMap(guildId) {
@@ -1685,6 +1779,26 @@ var undiscordUiCss = (`
           this.state._emptyPageStreak = 0;
         }
 
+        // If the search page gave us no usable message, the search index may be
+        // empty for this channel. Read the channel history instead of stopping.
+        if (!this.state._historyScanActive && !!this.options.channelId && this.state._rawDiscoveredCount === 0) {
+          const pageGroups = Array.isArray(this.state._seachResponse?.messages) ? this.state._seachResponse.messages.length : 0;
+          const processed = this.state.delCount + this.state.failCount + (this.state._skippedUniqueCount || 0);
+          const expectMore = (this.state.grandTotal || 0) > processed;
+          let shouldFallback = pageGroups > 0 || expectMore;
+          if (!shouldFallback && !this.state._historyProbeDone) {
+            // No totals yet: check a few history pages before giving up.
+            this.state._historyProbeDone = true;
+            shouldFallback = await this.probeHistoryForMatches();
+          }
+          if (shouldFallback) {
+            const reason = pageGroups > 0
+              ? `search page had ${pageGroups} hit group(s) but no matching message`
+              : 'search page returned no messages';
+            if (await this.tryHistoryScanFallback(reason)) continue;
+          }
+        }
+
 	      log.verb(
 	        `Grand total: ${this.state.grandTotal}`,
 	        `(Messages in current page: ${this.state._seachResponse.messages.length}`,
@@ -1710,7 +1824,7 @@ var undiscordUiCss = (`
 
           // After real deletions, perform an immediate re-check to finish without
           // waiting for the next full search cycle/searchDelay.
-          if (!this.options.previewMode) {
+          if (!this.options.previewMode && !this.state._historyScanActive) {
             const doneNow = await this.quickCheckIfDone();
             if (doneNow) {
               if (isJob) break;
@@ -2082,6 +2196,13 @@ var undiscordUiCss = (`
 	      this.stats.throttledTotalTime += w;
 	      log.warn(`This channel isn't indexed yet. Waiting ${w}ms for discord to index it...`);
 	      await this.waitWithTracking(w);
+	      this.state._indexRetries = (this.state._indexRetries || 0) + 1;
+	      if (this.state._indexRetries > 3) {
+	        this.state._indexRetries = 0;
+	        if (await this.tryHistoryScanFallback('search index not ready (status 202)')) {
+	          return await this.search();
+	        }
+	      }
 	      return await this.search();
 	    }
 
@@ -2127,7 +2248,7 @@ var undiscordUiCss = (`
 
 	    // search returns messages near the the actual message, only get the messages we searched for.
 	    const discoveredMessagesRaw = (Array.isArray(data.messages) ? data.messages : [])
-        .map(convo => Array.isArray(convo) ? convo.find(message => message.hit === true) : null)
+        .map(convo => this.pickHitMessage(convo))
         .filter(Boolean);
       this.state._rawDiscoveredCount = discoveredMessagesRaw.length;
 
@@ -3211,6 +3332,8 @@ body.undiscord-pick-message.after [id^="message-content-"]:hover::after {
           const data = await retry.json();
           return { channelId: ch, count: Math.max(0, Number(data?.total_results || 0)), method: 'search_total_after_index' };
         }
+        // Index is still not ready: let the history scan below count for us.
+        throw new Error('search index not ready');
       }
 
       const body = await resp.clone().json().catch(() => null);
