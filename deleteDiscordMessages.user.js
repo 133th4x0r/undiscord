@@ -1147,6 +1147,8 @@ var undiscordUiCss = (`
       _historyExhausted: false,
       _historyFetchedPages: 0,
       _historyProbeDone: false,
+      _historyProbeExhausted: false,
+      _pagesWithHits: 0,
       _batchActive: false,
       _batchDelCount: 0,
       _batchFailCount: 0,
@@ -1199,6 +1201,8 @@ var undiscordUiCss = (`
         _historyExhausted: false,
         _historyFetchedPages: 0,
         _historyProbeDone: false,
+        _historyProbeExhausted: false,
+        _pagesWithHits: 0,
         _batchActive: false,
         _batchDelCount: 0,
         _batchFailCount: 0,
@@ -1246,15 +1250,22 @@ var undiscordUiCss = (`
 
     messageMatchesLocalHistoryFilters(message) {
       if (!message) return false;
+      const messageId = String(message?.id || '');
+      if (!messageId) return false;
       if (this.options.authorId && String(message?.author?.id || '') !== String(this.options.authorId)) return false;
 
-      if (this.options.minId) {
-        const minSnow = String(toSnowflake(this.options.minId));
-        if (BigInt(message.id) <= BigInt(minSnow)) return false;
-      }
-      if (this.options.maxId) {
-        const maxSnow = String(toSnowflake(this.options.maxId));
-        if (BigInt(message.id) >= BigInt(maxSnow)) return false;
+      // A bad id or an unparsable date must not abort a whole page.
+      try {
+        if (this.options.minId) {
+          const minSnow = String(toSnowflake(this.options.minId));
+          if (BigInt(messageId) <= BigInt(minSnow)) return false;
+        }
+        if (this.options.maxId) {
+          const maxSnow = String(toSnowflake(this.options.maxId));
+          if (BigInt(messageId) >= BigInt(maxSnow)) return false;
+        }
+      } catch {
+        return false;
       }
 
       const content = String(message.content || '');
@@ -1269,6 +1280,17 @@ var undiscordUiCss = (`
     }
 
     async searchByHistoryScan() {
+      if (this.state._historyExhausted) {
+        // Already walked to the start of the range: report an empty page.
+        this.state._seachResponse = {
+          messages: [],
+          total_results: this.state.grandTotal || 0,
+          doing_deep_historical_index: false,
+          __undiscord_history_scan: true,
+        };
+        return this.state._seachResponse;
+      }
+
       const channelId = String(this.options.channelId || '').trim();
       if (!channelId) {
         this.state._seachResponse = {
@@ -1350,6 +1372,14 @@ var undiscordUiCss = (`
       this.state._historyFetchedPages = (this.state._historyFetchedPages || 0) + 1;
       if (list.length > 0) {
         this.state._historyBeforeId = String(list[list.length - 1].id);
+        if (this.options.minId) {
+          // Stop at minId instead of walking to the start of the channel.
+          try {
+            if (BigInt(this.state._historyBeforeId) <= BigInt(String(toSnowflake(this.options.minId)))) {
+              this.state._historyExhausted = true;
+            }
+          } catch {}
+        }
       } else {
         this.state._historyExhausted = true;
       }
@@ -1368,6 +1398,13 @@ var undiscordUiCss = (`
         __undiscord_history_scan: true,
       };
       this.state._seachResponse = data;
+      if ((this.state._historyFetchedPages || 0) % 50 === 0) {
+        log.info(
+          `History scan: ${this.state._historyFetchedPages} pages read,`,
+          `${matched.length} matched on this page,`,
+          `before=${this.state._historyBeforeId || '<none>'}`
+        );
+      }
       log.verb(
         `history:scan fetched=${list.length} matched=${matched.length}`,
         `before=${this.state._historyBeforeId || '<none>'}`,
@@ -1411,38 +1448,58 @@ var undiscordUiCss = (`
     /**
      * Check a limited number of channel history pages for a message that
      * matches the current filters. Used before switching to a full history scan.
+     * Returns 'found' (matches exist), 'exhausted' (walked the whole range and
+     * found nothing), or 'capped' / 'error' (result unknown, we stopped early).
      */
     async probeHistoryForMatches(maxPages = 20) {
       const channelId = String(this.options.channelId || '').trim();
-      if (!channelId || !this.options.authToken) return false;
+      if (!channelId || !this.options.authToken) return 'error';
+
+      let minSnow = null;
+      if (this.options.minId) {
+        try {
+          minSnow = BigInt(String(toSnowflake(this.options.minId)));
+        } catch {
+          minSnow = null;
+        }
+      }
 
       let before = this.options.maxId ? String(toSnowflake(this.options.maxId)) : '';
       try {
         for (let page = 0; page < maxPages; page++) {
-          if (!this.state.running) return false;
+          if (!this.state.running) return 'error';
           const qs = queryString([['limit', '100'], ['before', before || undefined]]);
           const resp = await fetch(`https://discord.com/api/v9/channels/${channelId}/messages?${qs}`, {
             headers: { Authorization: this.options.authToken },
           });
-          if (!resp.ok) return false;
+          if (!resp.ok) {
+            log.verb(`history:probe stopped on status ${resp.status}`);
+            return resp.status === 429 ? 'capped' : 'error';
+          }
 
           const batch = await resp.json();
           const list = Array.isArray(batch) ? batch : [];
-          if (!list.length) return false;
+          if (!list.length) return 'exhausted';
 
           if (list.some((m) => this.messageMatchesLocalHistoryFilters(m))) {
             log.verb(`history:probe found matching messages in page ${page + 1} of channel ${channelId}`);
-            return true;
+            return 'found';
           }
 
           before = String(list[list.length - 1]?.id || '');
-          if (!before) return false;
+          if (!before) return 'exhausted';
+          if (minSnow !== null) {
+            try {
+              if (BigInt(before) <= minSnow) return 'exhausted';
+            } catch {}
+          }
           await this.waitWithTracking(120);
         }
-      } catch {
-        return false;
+      } catch (err) {
+        log.verb('history:probe failed', String(err && (err.message || err)));
+        return 'error';
       }
-      return false;
+      return 'capped';
     }
 
     /**
@@ -1785,7 +1842,15 @@ var undiscordUiCss = (`
           if (!shouldFallback && !this.state._historyProbeDone) {
             // No totals yet: check a few history pages before giving up.
             this.state._historyProbeDone = true;
-            shouldFallback = await this.probeHistoryForMatches();
+            const probe = await this.probeHistoryForMatches();
+            shouldFallback = probe === 'found';
+            if (probe === 'exhausted') {
+              // The probe walked the whole range: there is really nothing to delete.
+              this.state._historyProbeExhausted = true;
+              log.verb('history:probe found no matching messages in the whole range.');
+            } else if (probe !== 'found') {
+              log.verb(`history:probe result=${probe} (range not fully checked).`);
+            }
           }
           if (shouldFallback) {
             const reason = pageGroups > 0
@@ -1870,6 +1935,17 @@ var undiscordUiCss = (`
             continue;
           }
 
+          // In history scan mode a page without matches is not the end of the
+          // channel. Keep walking back until the channel start or minId.
+          if (this.state._historyScanActive && pageCount === 0 && !this.state._historyExhausted) {
+            log.verb(
+              `history:scan page ${this.state._historyFetchedPages || 0} had no matches, continuing`,
+              `before=${this.state._historyBeforeId || '<none>'}`
+            );
+            await this.waitWithTracking(150);
+            continue;
+          }
+
           // Discord search may temporarily return an empty page right after deletions (index lag).
           const processed = this.state.delCount + this.state.failCount + (this.state._skippedUniqueCount || 0);
           const target = this.state.grandTotal || 0;
@@ -1880,6 +1956,13 @@ var undiscordUiCss = (`
             log.warn(`Search returned an empty page but only processed ${processed}/${target}. Waiting ${Math.round(waitMs)}ms and retrying...`);
             await this.waitWithTracking(waitMs);
             continue;
+          }
+
+          // The search never returned one usable message in this job, so the
+          // index may be empty for this channel. Walk the history before giving up.
+          if (!this.state._historyScanActive && !!this.options.channelId &&
+            !this.state._historyProbeExhausted && (this.state._pagesWithHits || 0) === 0) {
+            if (await this.tryHistoryScanFallback('search kept returning empty pages')) continue;
           }
 
           log.verb('Ended because API returned an empty page.');
@@ -2232,6 +2315,10 @@ var undiscordUiCss = (`
           `filter:scope_match direct=${matchedDirect} parent=${matchedParent}`,
           `target=${forceChannelId}`
         );
+      }
+
+      if (discoveredMessages.length > 0) {
+        this.state._pagesWithHits = (this.state._pagesWithHits || 0) + 1;
       }
 
       const rawByChannel = discoveredMessagesRaw.reduce((acc, m) => {
