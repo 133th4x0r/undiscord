@@ -1087,7 +1087,6 @@ var undiscordUiCss = (`
   const redact = str => `<x>${escapeHTML(str)}</x>`;
   const redactAuthor = str => `<x class="priv-author">${escapeHTML(str)}</x>`;
 	const queryString = params => params.filter(p => p[1] !== undefined).map(p => p[0] + '=' + encodeURIComponent(p[1])).join('&');
-	const ask = async msg => new Promise(resolve => setTimeout(() => resolve(window.confirm(msg)), 10));
 	const toSnowflake = (date) => /:/.test(date) ? ((new Date(date).getTime() - 1420070400000) * Math.pow(2, 22)) : date;
 	const replaceInterpolations = (str, obj, removeMissing = false) => str.replace(/\{\{([\w_]+)\}\}/g, (m, key) => obj[key] || (removeMissing ? '' : m));
 
@@ -1117,7 +1116,6 @@ var undiscordUiCss = (`
 	    deleteDelay: null, // Delay between each delete operation
       previewMode: false, // Simulate deletions without calling DELETE
 	    maxAttempt: 2, // Attempts to delete a single message if it fails
-	    askForConfirmation: true,
       retryOnNetworkError: true,
       maxNetworkRetries: 8,
       networkRetryBaseDelay: 1000,
@@ -1207,7 +1205,6 @@ var undiscordUiCss = (`
         _batchGrandTotal: 0,
 	    };
 
-	    this.options.askForConfirmation = true;
       this._channelMetaCache = new Map();
       this._guildChannelMapCache = new Map();
       this._activeRequestController = null;
@@ -1718,7 +1715,6 @@ var undiscordUiCss = (`
         this.state._batchDelCount = batchSnapshot.delCount;
         this.state._batchFailCount = batchSnapshot.failCount;
         this.state._batchGrandTotal = batchSnapshot.grandTotal;
-	      this.options.askForConfirmation = false;
 	      this.state.running = true; // continue running
 	    }
 
@@ -1814,12 +1810,6 @@ var undiscordUiCss = (`
 
 	      // if there are messages to delete, delete them
 	      if (this.state._messagesToDelete.length > 0) {
-
-	        if (await this.confirm() === false) {
-	          this.state.running = false; // break out of a job
-	          break; // immmediately stop this iteration
-	        }
-
 	        await this.deleteMessagesFromList();
 
           // After real deletions, perform an immediate re-check to finish without
@@ -1998,48 +1988,6 @@ var undiscordUiCss = (`
       } else {
         this.stats.etr = targetMs;
       }
-	  }
-
-	  /** As for confirmation in the beggining process */
-	  async confirm() {
-	    if (!this.options.askForConfirmation) return true;
-
-	    log.verb('Waiting for your confirmation...');
-      const batchPreviewLines = this.state._batchActive && Array.isArray(this.options.batchPreviewLines)
-        ? this.options.batchPreviewLines
-        : null;
-	    const preview = batchPreviewLines?.length
-        ? batchPreviewLines.join('\n')
-        : this.state._messagesToDelete
-          .map(m => `${m.author.username}#${m.author.discriminator}: ${m.attachments.length ? '[ATTACHMENTS]' : m.content}`)
-          .join('\n');
-
-      const confirmTotal = this.state._batchActive
-        ? (
-          this.state._batchGrandTotal > 0
-            ? Math.max(
-              this.state._batchGrandTotal,
-              this.state._batchDelCount + this.state._batchFailCount
-            )
-            : this.state.grandTotal
-        )
-        : this.state.grandTotal;
-	    const answer = await ask(
-	      `Do you want to delete ~${confirmTotal} messages? (Estimated time: ${msToHMS(this.stats.etr)})` +
-        (this.options.previewMode ? '\n[Preview mode ON: no message will actually be deleted.]' : '') +
-	      '(The actual number of messages may be less, depending if you\'re using filters to skip some messages)' +
-	      '\n\n---- Preview ----\n' +
-	      preview
-	    );
-
-	    if (!answer) {
-	      return false;
-	    }
-	    else {
-	      log.verb('OK');
-	      this.options.askForConfirmation = false; // do not ask for confirmation again on the next request
-	      return true;
-	    }
 	  }
 
 	  async search() {
@@ -5315,7 +5263,6 @@ async function startAction() {
             previewMode,
             searchDelay,
             deleteDelay,
-            askForConfirmation: false,
           };
           throwIfHardStop();
           await undiscordCore.runBatch(jobs);
